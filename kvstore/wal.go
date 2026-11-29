@@ -52,7 +52,6 @@ func (meta *walMetadata) sortMetadata() {
 }
 
 type wal struct {
-	Entries              []walEntry
 	sortedSegments       []*walSegment
 	openSegment          *walSegment
 	metatada             *walMetadata
@@ -63,7 +62,11 @@ type wal struct {
 
 func newWal() *wal {
 	wal := &wal{}
+
+	wal.loadMetadata()
+	wal.readSegments()
 	wal.startCleanupTicker()
+
 	return wal
 }
 
@@ -171,16 +174,17 @@ func (wal *wal) loadMetadata() {
 }
 
 func (wal *wal) readSegments() {
-	wal.loadMetadata()
+	if wal.metatada == nil {
+		wal.metatada = &walMetadata{
+			SortedSegmentsMetadata: []*walSegmentMetadata{},
+		}
+	}
+
 	var segments []*walSegment = []*walSegment{}
 
 	for _, meta := range wal.metatada.SortedSegmentsMetadata {
 		segments = append(segments, newWalSegment(meta))
 	}
-
-	sort.Slice(segments, func(i, j int) bool {
-		return segments[i].meta.SegmentIndex < segments[j].meta.SegmentIndex
-	})
 
 	if len(segments) > 0 {
 		wal.openSegment = segments[len(segments)-1]
@@ -202,29 +206,27 @@ func (wal *wal) WriteEntry(entry *walEntry) error {
 
 	if err == nil {
 		wal.saveMetadata()
-		wal.Entries = append(wal.Entries, *entry)
 	}
 	return err
 }
 
-func (wal *wal) ReadEntries() error {
-	wal.readSegments()
-
-	entries := []walEntry{}
-	for _, segment := range wal.sortedSegments {
-		if segment.meta.IsCompactedSegment && !segment.meta.CompactionCompleted {
+func (wal *wal) GetEntry(key string) *walEntry {
+	count := len(wal.sortedSegments)
+	for i := count - 1; i >= 0; i-- {
+		segment := wal.sortedSegments[i]
+		offset, exists := segment.hashIndex[key]
+		if !exists {
 			continue
 		}
 
-		segmentEntries, err := segment.readEntries()
-		if err != nil {
-			return err
+		entry := segment.ReadEntryAtOffset(offset)
+		if entry == nil {
+			continue
 		}
 
-		entries = append(entries, segmentEntries...)
+		return entry
 	}
 
-	wal.Entries = entries
 	return nil
 }
 

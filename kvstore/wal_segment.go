@@ -30,6 +30,7 @@ type walSegment struct {
 	file       *os.File
 	fileWriter *bufio.Writer
 	writeMutex sync.Mutex
+	hashIndex  map[string]int64
 }
 
 func newWalSegment(meta *walSegmentMetadata) *walSegment {
@@ -38,8 +39,10 @@ func newWalSegment(meta *walSegmentMetadata) *walSegment {
 	}
 
 	segment := walSegment{
-		meta: meta,
+		meta:      meta,
+		hashIndex: make(map[string]int64),
 	}
+	segment.loadHashIndex()
 
 	return &segment
 }
@@ -57,6 +60,28 @@ func (meta *walSegmentMetadata) isAtCapacity() bool {
 		return false
 	}
 	return (meta.LastEntryIndex - meta.FirstEntryIndex) >= walSegmentSize
+}
+
+func (walSegment *walSegment) ReadEntryAtOffset(offset int64) *walEntry {
+	file, err := os.Open(walSegment.meta.segmentLogFilePath())
+	if err != nil {
+		return nil
+	}
+
+	file.Seek(offset, io.SeekStart)
+	reader := bufio.NewReader(file)
+	bytes, err := reader.ReadBytes('\n')
+	if err != nil {
+		return nil
+	}
+
+	var entry *walEntry = &walEntry{}
+	err = json.Unmarshal(bytes, entry)
+	if err != nil {
+		panic(err)
+	}
+
+	return entry
 }
 
 func (walSegment *walSegment) writeEntry(entry *walEntry, index *uint64) error {
@@ -91,8 +116,16 @@ func (walSegment *walSegment) writeEntry(entry *walEntry, index *uint64) error {
 	} else {
 		entry.Index = walSegment.meta.LastEntryIndex
 	}
+
+	//get the offset the new entry is to be written to
+	offset, err := walSegment.file.Seek(0, io.SeekEnd)
+	if err != nil {
+		panic(err)
+	}
+
+	//write the entry to file
 	bytes, _ := json.Marshal(entry)
-	_, err := walSegment.fileWriter.Write(append(bytes, '\n'))
+	_, err = walSegment.fileWriter.Write(append(bytes, '\n'))
 	walSegment.fileWriter.Flush()
 
 	if err == nil {
@@ -101,23 +134,31 @@ func (walSegment *walSegment) writeEntry(entry *walEntry, index *uint64) error {
 		}
 	}
 
+	//update the hash index with the offset of the new entry
+	k, _ := entry.keyValue()
+	walSegment.hashIndex[*k] = offset
+
 	return err
 }
 
-func (walSegment *walSegment) readEntries() ([]walEntry, error) {
+func (walSegment *walSegment) loadHashIndex() error {
+	if walSegment.meta.IsCompactedSegment && !walSegment.meta.CompactionCompleted {
+		return nil
+	}
+
 	os.Mkdir("dat", 0755)
 	file, err := os.Open(walSegment.meta.segmentLogFilePath())
 
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return []walEntry{}, nil
+			return nil
 		}
 
-		return []walEntry{}, err
+		return err
 	}
 
 	reader := bufio.NewReader(file)
-	var entries = []walEntry{}
+	diskOffeset := int64(0)
 
 	for {
 		bytes, err := reader.ReadBytes('\n')
@@ -130,10 +171,14 @@ func (walSegment *walSegment) readEntries() ([]walEntry, error) {
 
 		var entry walEntry
 		json.Unmarshal(bytes, &entry)
-		entries = append(entries, entry)
+
+		key, _ := entry.keyValue()
+
+		walSegment.hashIndex[*key] = diskOffeset
+		diskOffeset += int64(len(bytes))
 	}
 
-	return entries, nil
+	return nil
 }
 
 type EntryOperation func(entry walEntry)
@@ -143,10 +188,11 @@ func (walSegment *walSegment) processEntries(operation EntryOperation) {
 	file, err := os.Open(walSegment.meta.segmentLogFilePath())
 
 	if err != nil {
-		panic(err)
+		return
 	}
 
 	reader := bufio.NewReader(file)
+
 	for {
 		bytes, err := reader.ReadBytes('\n')
 		if err != nil {

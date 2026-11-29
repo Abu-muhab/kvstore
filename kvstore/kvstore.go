@@ -8,12 +8,6 @@ func NewKvStore() *KvStore {
 	store := KvStore{
 		wal: *newWal(),
 	}
-
-	err := store.wal.loadHashIndex()
-	if err != nil {
-		panic(err)
-	}
-
 	return &store
 }
 
