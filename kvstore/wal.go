@@ -26,11 +26,12 @@ type walEntry struct {
 }
 
 func (entry *walEntry) keyValue() (*string, *string) {
-	if entry.EntryType == WalEntryTypeSetCommand {
+	switch entry.EntryType {
+	case WalEntryTypeSetCommand:
 		command := SetValueCommand{}
 		command.fromWalEntry(*entry)
 		return &command.Key, &command.Value
-	} else if entry.EntryType == WalEntryTypeDeleteCommand {
+	case WalEntryTypeDeleteCommand:
 		command := DeleteValueCommand{}
 		command.fromWalEntry(*entry)
 		return &command.Key, nil
@@ -136,7 +137,7 @@ func (wal *wal) getNextDirtySegment() *walSegmentMetadata {
 	var value *walSegmentMetadata
 
 	for _, meta := range wal.metatada.SortedSegmentsMetadata {
-		if !meta.IsCompactedSegment {
+		if meta.CompactionState == StateDefault {
 			value = meta
 			break
 		}
@@ -214,7 +215,7 @@ func (wal *wal) GetEntry(key string) *walEntry {
 	count := len(wal.sortedSegments)
 	for i := count - 1; i >= 0; i-- {
 		segment := wal.sortedSegments[i]
-		offset, exists := segment.hashIndex[key]
+		offset, exists := segment.keyOffsetIndex[key]
 		if !exists {
 			continue
 		}
@@ -326,8 +327,7 @@ func (wal *wal) cleanSegments() {
 	for index, entry := range entries {
 		if currentBatchSize == 0 {
 			currentSegmentMeta = wal.newMetadata(uint64(len(newSegmentMetas)), entry.Index)
-			currentSegmentMeta.IsCompactedSegment = true
-			currentSegmentMeta.CompactionCompleted = false
+			currentSegmentMeta.CompactionState = StateCompacting
 			currentSegmentMeta.FirstEntryIndex = entry.Index
 			currentSegment = newWalSegment(currentSegmentMeta)
 			newSegmentMetas = append(newSegmentMetas, currentSegmentMeta)
@@ -347,7 +347,7 @@ func (wal *wal) cleanSegments() {
 	}
 
 	for _, meta := range newSegmentMetas {
-		meta.CompactionCompleted = true
+		meta.CompactionState = StateCompacted
 		meta.Closed = true
 	}
 	wal.saveMetadata()
